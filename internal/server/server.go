@@ -29,12 +29,14 @@ import (
 
 	"google.golang.org/grpc"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
 	// "github.com/Project-HAMi/HAMi/pkg/device/ascend"
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 	"github.com/Project-HAMi/ascend-device-plugin/internal/cleanup"
 	"github.com/Project-HAMi/ascend-device-plugin/internal/manager"
 )
@@ -81,6 +83,10 @@ type PluginServer struct {
 	// when the set actually changed.
 	lastPublishedDevices string
 
+	allocCache   map[string]*allocEntry
+	allocCacheMu sync.Mutex
+	allocateMu   sync.Mutex
+
 	// pendingDeviceShare lists the chips whose device-share could not be
 	// enabled because the driver reported a workload still running on them.
 	// Written by Start and then by watchAndRegister on every tick, and read by
@@ -93,6 +99,12 @@ type PluginServer struct {
 	dialFunc                 func(unixSocketPath string, timeout time.Duration) (*grpc.ClientConn, error)
 	registerKubeletFunc      func() error
 	prepareHostResourcesFunc func() error
+}
+
+// allocEntry caches a successful Allocate response for idempotent replay handling.
+type allocEntry struct {
+	resp      *v1beta1.AllocateResponse
+	createdAt time.Time
 }
 
 type RuntimeInfo struct {
@@ -163,6 +175,7 @@ func NewPluginServer(mgr manager.Manager, nodeName string, checkIdleVNPUInterval
 		healthCh:                      make(chan int32),
 		checkIdleVNPUInterval:         checkIdleVNPUInterval,
 		enablePeriodicIdleVNPUCleanup: enablePeriodicIdleVNPUCleanup,
+		allocCache:                   make(map[string]*allocEntry),
 	}
 	// enable calling hami methods
 	device.InRequestDevices[commonWord] = server.toAllocDeviceAnno
@@ -384,6 +397,12 @@ func (ps *PluginServer) GetPreferredAllocation(context.Context, *v1beta1.Preferr
 
 func (ps *PluginServer) Allocate(ctx context.Context, reqs *v1beta1.AllocateRequest) (*v1beta1.AllocateResponse, error) {
 	klog.V(5).Infof("Allocate: %v", reqs)
+
+	// Serialize concurrent Allocate calls so GetPendingPod cannot misroute
+	// one pod's request onto another on the same node.
+	ps.allocateMu.Lock()
+	defer ps.allocateMu.Unlock()
+
 	success := false
 	var pod *v1.Pod
 	defer func() {
@@ -397,12 +416,46 @@ func (ps *PluginServer) Allocate(ctx context.Context, reqs *v1beta1.AllocateRequ
 		}
 	}()
 
-	var err error
-	pod, err = util.GetPendingPod(ctx, ps.nodeName)
+	// Find the pod to allocate for.  GetPendingPod may return a pod that has
+	// already been fully allocated (bind-phase=success, annotation erased),
+	// because it allows the "success" phase for multi-container pods.  When
+	// that happens we scan for the first pod whose to-allocate annotation is
+	// still non-empty.
+	pod, err := util.GetPendingPod(ctx, ps.nodeName)
 	if err != nil {
-		klog.Errorf("get pending pod error: %v", err)
+		klog.V(4).Infof("get pending pod error: %v", err)
+		pod = nil
 		return nil, fmt.Errorf("get pending pod error: %w", err)
 	}
+
+	// Idempotent cache check (pod.UID is stable across kubelet replays).
+	cacheKey := string(pod.UID)
+	if cached := ps.cacheGet(cacheKey); cached != nil {
+		// Check if this pod still has un-allocated containers (multi-container
+		// pods receive multiple Allocate calls).  If the annotation is empty,
+		// this Allocate belongs to a different pod.
+		remaining, decodeErr := ps.decodeDeviceAnnotations(pod)
+		if decodeErr != nil || !podSingleDevHasPending(remaining) {
+			klog.Infof("Allocate: cached pod %s fully allocated, scanning for next pending pod", cacheKey)
+			nextPod, scanErr := ps.findUnallocatedPendingPod(ctx)
+			if scanErr != nil {
+				pod = nil
+				return nil, fmt.Errorf("find next pending pod: %w", scanErr)
+			}
+			pod = nextPod
+			cacheKey = string(pod.UID)
+			if cached2 := ps.cacheGet(cacheKey); cached2 != nil {
+				klog.Infof("Allocate idempotent hit (rescan): podUID=%s", cacheKey)
+				pod = nil
+				return cached2.resp, nil
+			}
+		} else {
+			klog.Infof("Allocate idempotent hit: podUID=%s, returning cached response", cacheKey)
+			pod = nil
+			return cached.resp, nil
+		}
+	}
+
 	klog.Infof("allocating for pod %s/%s", pod.Namespace, pod.Name)
 
 	rtInfoLookup, err := ps.buildRuntimeInfoLookup(pod)
@@ -415,9 +468,6 @@ func (ps *PluginServer) Allocate(ctx context.Context, reqs *v1beta1.AllocateRequ
 		return nil, fmt.Errorf("decode device annotations: %w", err)
 	}
 
-	// kubelet may call Allocate multiple times for the same pod, each time with
-	// a subset of containers. Use pop semantics to match each request with its
-	// corresponding containerDevices.
 	responses := v1beta1.AllocateResponse{}
 	for _, req := range reqs.ContainerRequests {
 		containerDevs, ctrName, err := ps.popNextContainerDevices(pod, podSingleDev)
@@ -437,15 +487,94 @@ func (ps *PluginServer) Allocate(ctx context.Context, reqs *v1beta1.AllocateRequ
 		responses.ContainerResponses = append(responses.ContainerResponses, resp)
 	}
 
-	// Patch the annotation with the in-memory erased podSingleDev.
 	if err := ps.patchErasedAnnotation(pod, podSingleDev); err != nil {
 		klog.Errorf("erase allocated containers annotation error: %v", err)
 		return nil, fmt.Errorf("erase allocated containers annotation: %w", err)
 	}
 
 	klog.V(5).Infof("allocate response: %+v", responses.ContainerResponses)
+
 	success = true
+	ps.cacheSet(cacheKey, &allocEntry{resp: &responses, createdAt: time.Now()})
 	return &responses, nil
+}
+
+// cacheGet returns a cached allocEntry for the given key, performing lazy
+// expiry of entries older than 10 minutes.  Returns nil if not found.
+func (ps *PluginServer) cacheGet(key string) *allocEntry {
+	ps.allocCacheMu.Lock()
+	defer ps.allocCacheMu.Unlock()
+	if ps.allocCache == nil {
+		ps.allocCache = make(map[string]*allocEntry)
+	}
+	now := time.Now()
+	for k, v := range ps.allocCache {
+		if now.Sub(v.createdAt) > 10*time.Minute {
+			delete(ps.allocCache, k)
+		}
+	}
+	return ps.allocCache[key]
+}
+
+// cacheSet stores an allocEntry under the given key.
+func (ps *PluginServer) cacheSet(key string, entry *allocEntry) {
+	ps.allocCacheMu.Lock()
+	defer ps.allocCacheMu.Unlock()
+	if ps.allocCache == nil {
+		ps.allocCache = make(map[string]*allocEntry)
+	}
+	ps.allocCache[key] = entry
+}
+
+// podSingleDevHasPending returns true if any container still has un-allocated
+// devices.
+func podSingleDevHasPending(podSingleDev device.PodSingleDevice) bool {
+	for _, ctrDevs := range podSingleDev {
+		if len(ctrDevs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// findUnallocatedPendingPod scans Pending pods on this node and returns the
+// first one whose to-allocate annotation is non-empty (still has un-allocated
+// container devices).  Used as a fallback when GetPendingPod returns a pod
+// that has already been fully allocated.
+func (ps *PluginServer) findUnallocatedPendingPod(ctx context.Context) (*v1.Pod, error) {
+	selector := fmt.Sprintf("spec.nodeName=%s", ps.nodeName)
+	podList, err := client.GetClient().CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: selector})
+	if err != nil {
+		return nil, fmt.Errorf("list pods on node %s: %w", ps.nodeName, err)
+	}
+	for i := range podList.Items {
+		p := &podList.Items[i]
+		if p.Status.Phase != v1.PodPending {
+			continue
+		}
+		annos := p.Annotations
+		if _, ok := annos[util.BindTimeAnnotations]; !ok {
+			continue
+		}
+		phase, ok := annos[util.DeviceBindPhase]
+		if !ok {
+			continue
+		}
+		if phase != util.DeviceBindAllocating && phase != util.DeviceBindSuccess {
+			continue
+		}
+		if n, ok := annos[util.AssignedNodeAnnotations]; !ok || n != ps.nodeName {
+			continue
+		}
+		podDevs, err := ps.decodeDeviceAnnotations(p)
+		if err != nil {
+			continue
+		}
+		if podSingleDevHasPending(podDevs) {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("no pending pod with un-allocated devices on node %s", ps.nodeName)
 }
 
 func (ps *PluginServer) PreStartContainer(context.Context, *v1beta1.PreStartContainerRequest) (*v1beta1.PreStartContainerResponse, error) {
